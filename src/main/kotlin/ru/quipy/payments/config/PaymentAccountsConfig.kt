@@ -83,6 +83,7 @@ class PaymentAccountsConfig {
                     readTimeoutMillis,
                     environment.getProperty("$accountSettings.attempt-timeout-millis", Long::class.java, 0L)
                         .takeIf { value -> value > 0 }?.let(Duration::ofMillis),
+                    environment.getProperty("$accountSettings.async-http", Boolean::class.java, false),
                 )
             }
     }

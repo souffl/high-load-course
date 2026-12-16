@@ -77,8 +77,8 @@ class APIController(
             it
         } ?: throw IllegalArgumentException("No such order $orderId")
 
-        val admission = paymentRequestQueue.submit(deadline) { receivedAt ->
-            orderPayer.processPayment(orderId, order.price, paymentId, deadline, receivedAt)
+        val admission = paymentRequestQueue.submit(deadline) { receivedAt, onFirstAttempt ->
+            orderPayer.processPayment(orderId, order.price, paymentId, deadline, receivedAt, onFirstAttempt)
         }
         return when (admission) {
             is PaymentRequestQueue.Admission.Accepted -> {
