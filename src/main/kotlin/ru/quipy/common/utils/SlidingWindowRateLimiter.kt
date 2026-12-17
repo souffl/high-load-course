@@ -23,7 +23,6 @@ class SlidingWindowRateLimiter(
 
     private val spacingNanos = if (smoothStarts) windowNanos / rate else 0L
 
-    // Up to 10 ms of credit lets a delayed coroutine catch up without a one-second burst.
     private val pacer = dispatchRatePerSecond?.let {
         TokenBucketRateLimiter(it, maxOf(1, it / 100), 1, TimeUnit.SECONDS, nanoTime)
     }
@@ -38,7 +37,6 @@ class SlidingWindowRateLimiter(
     }
 
     suspend fun acquireBefore(deadline: Long): Boolean {
-        // Only the first waiter sets a timer. Others suspend in FIFO order, without blocking threads.
         mutex.withLock {
             while (true) {
                 val remainingMillis = deadline - System.currentTimeMillis()

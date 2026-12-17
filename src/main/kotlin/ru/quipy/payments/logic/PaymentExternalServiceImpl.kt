@@ -23,7 +23,6 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
 import org.slf4j.LoggerFactory
-import org.slf4j.event.Level
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
@@ -123,7 +122,6 @@ class PaymentExternalSystemAdapterImpl(
                     it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
                 }
             }
-            logger.debug("[{}] Submit: {}, txId: {}", accountName, paymentId, transactionId)
 
             val request = Request.Builder().run {
                 val requestUrl = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount"
@@ -164,10 +162,6 @@ class PaymentExternalSystemAdapterImpl(
                 val providerTimedOut = providerAttemptTimeout != null && responseCode == 408 && body.message == "Timeout" &&
                     body.transactionId == transactionId.toString() && body.paymentId == paymentId.toString()
                 if (body.result || !(providerTimedOut || isTemporaryError(body.message)) || attempt == maxAttempts) {
-                    logger.atLevel(if (body.result) Level.DEBUG else Level.WARN).log(
-                        "[{}] Payment processed for txId: {}, payment: {}, succeeded: {}, message: {}",
-                        accountName, transactionId, paymentId, body.result, body.message,
-                    )
                     recordResult(paymentId, transactionId, body.result, body.message)
                     return
                 }
@@ -177,10 +171,6 @@ class PaymentExternalSystemAdapterImpl(
                     recordResult(paymentId, transactionId, false, body.message)
                     return
                 }
-                logger.info(
-                    "[$accountName] {} for payment $paymentId; retry {}/{} in {} ms",
-                    body.message, attempt, maxAttempts, backoffMillis
-                )
                 delay(backoffMillis)
             }
         } catch (e: CancellationException) {
@@ -229,7 +219,6 @@ class PaymentExternalSystemAdapterImpl(
             .build()
         val timer = Timer.start(meterRegistry)
         val response = try {
-            // Bound the response body as well as the headers and cancel the exchange on timeout.
             withTimeoutOrNull(callBudget) {
                 client.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofString()).await()
             } ?: throw HttpTimeoutException("Payment provider response timed out")

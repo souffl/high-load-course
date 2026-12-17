@@ -49,10 +49,6 @@ class PaymentRequestQueue(
     init {
         meterRegistry.gauge("payment.queue.pending.starts", state) { it.get().pending.toDouble() }
         meterRegistry.gauge("payment.queue.active", state) { it.get().active.toDouble() }
-        logger.info(
-            "Payment scheduler: accountRateLimitPerSecond={}, maxActive={}, maxPending={}, deadlineAdmissionEnabled={}, admissionProcessingBudgetMillis={}",
-            accountRatePerSecond, maxActive, maxPending, deadlineAdmissionEnabled, processingBudgetMillis,
-        )
     }
 
     fun submit(deadline: Long, action: suspend (Long, () -> Unit) -> Unit): Admission {
@@ -62,7 +58,7 @@ class PaymentRequestQueue(
             if (!current.accepting || current.active >= maxActive || current.pending >= maxPending ||
                 !canStartBeforeDeadline(receivedAt, deadline, current.pending)
             ) {
-                return rejected(receivedAt, deadline)
+                return Admission.Rejected
             }
             val reserved = current.copy(active = current.active + 1, pending = current.pending + 1)
             if (state.compareAndSet(current, reserved)) break
@@ -78,14 +74,6 @@ class PaymentRequestQueue(
             if (!remaining.accepting && remaining.active == 0) jobs.complete()
         }
         return Admission.Accepted(receivedAt)
-    }
-
-    private fun rejected(receivedAt: Long, deadline: Long): Admission.Rejected {
-        logger.info(
-            "Payment admission rejected: pendingStarts={}, deadlineInMillis={}",
-            state.get().pending, deadline - receivedAt,
-        )
-        return Admission.Rejected
     }
 
     private fun canStartBeforeDeadline(receivedAt: Long, deadline: Long, startsAhead: Int): Boolean {
