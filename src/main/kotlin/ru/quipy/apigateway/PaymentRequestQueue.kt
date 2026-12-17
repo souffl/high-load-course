@@ -12,7 +12,7 @@ import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Component
 import ru.quipy.payments.logic.PaymentExternalSystemAdapter
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @Component
 class PaymentRequestQueue(
@@ -40,50 +40,60 @@ class PaymentRequestQueue(
     private val maxActive = paymentAccounts.minOf { it.parallelism() }.toLong() + maxPending
 
     private val logger = LoggerFactory.getLogger(PaymentRequestQueue::class.java)
-    private val pendingStarts = AtomicInteger()
-    private val activePayments = AtomicInteger()
-    private var accepting = true
+    private val admissionState = AtomicReference(AdmissionState(accepting = true, pendingStarts = 0, activePayments = 0))
     private val jobs = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Default + jobs + CoroutineExceptionHandler { _, error ->
         logger.error("Payment processing failed", error)
     })
 
     init {
-        meterRegistry.gauge("payment.queue.pending.starts", pendingStarts)
-        meterRegistry.gauge("payment.queue.active", activePayments)
+        meterRegistry.gauge("payment.queue.pending.starts", admissionState) { it.get().pendingStarts.toDouble() }
+        meterRegistry.gauge("payment.queue.active", admissionState) { it.get().activePayments.toDouble() }
         logger.info(
             "Payment scheduler: accountRateLimitPerSecond={}, maxActive={}, maxPending={}, deadlineAdmissionEnabled={}, admissionProcessingBudgetMillis={}",
             accountRatePerSecond, maxActive, maxPending, deadlineAdmissionEnabled, processingBudgetMillis,
         )
     }
 
-    @Synchronized
     fun submit(deadline: Long, action: suspend (Long, () -> Unit) -> Unit): Admission {
         val receivedAt = System.currentTimeMillis()
-        val startsAhead = pendingStarts.get()
-        if (!accepting || activePayments.get() >= maxActive || startsAhead >= maxPending ||
-            !canStartBeforeDeadline(receivedAt, deadline, startsAhead)
-        ) {
+        if (!reservePayment(deadline)) {
             return rejected(receivedAt, deadline)
         }
 
-        pendingStarts.incrementAndGet()
-        activePayments.incrementAndGet()
         val pending = AtomicBoolean(true)
         val leavePending: () -> Unit = {
-            if (pending.getAndSet(false)) pendingStarts.decrementAndGet()
+            if (pending.getAndSet(false)) {
+                admissionState.updateAndGet { it.copy(pendingStarts = it.pendingStarts - 1) }
+            }
         }
         scope.launch { action(receivedAt, leavePending) }.invokeOnCompletion {
-            leavePending()
-            activePayments.decrementAndGet()
+            val pendingToRelease = if (pending.getAndSet(false)) 1 else 0
+            val state = admissionState.updateAndGet {
+                it.copy(pendingStarts = it.pendingStarts - pendingToRelease, activePayments = it.activePayments - 1)
+            }
+            completeIfDrained(state)
         }
         return Admission.Accepted(receivedAt)
+    }
+
+    private fun reservePayment(deadline: Long): Boolean {
+        while (true) {
+            val state = admissionState.get()
+            if (!state.accepting || state.activePayments >= maxActive || state.pendingStarts >= maxPending ||
+                !canStartBeforeDeadline(System.currentTimeMillis(), deadline, state.pendingStarts)
+            ) {
+                return false
+            }
+            val reserved = state.copy(pendingStarts = state.pendingStarts + 1, activePayments = state.activePayments + 1)
+            if (admissionState.compareAndSet(state, reserved)) return true
+        }
     }
 
     private fun rejected(receivedAt: Long, deadline: Long): Admission.Rejected {
         logger.info(
             "Payment admission rejected: pendingStarts={}, deadlineInMillis={}",
-            pendingStarts.get(), deadline - receivedAt,
+            admissionState.get().pendingStarts, deadline - receivedAt,
         )
         return Admission.Rejected
     }
@@ -95,16 +105,20 @@ class PaymentRequestQueue(
     }
 
     @PreDestroy
-    @Synchronized
     fun shutdown() {
-        accepting = false
-        jobs.complete()
+        completeIfDrained(admissionState.updateAndGet { it.copy(accepting = false) })
+    }
+
+    private fun completeIfDrained(state: AdmissionState) {
+        if (!state.accepting && state.activePayments == 0L) jobs.complete()
     }
 
     sealed interface Admission {
         data class Accepted(val receivedAt: Long) : Admission
         data object Rejected : Admission
     }
+
+    private data class AdmissionState(val accepting: Boolean, val pendingStarts: Int, val activePayments: Long)
 
     private companion object {
         const val DEFAULT_MAX_PENDING = 10_000

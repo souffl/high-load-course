@@ -20,7 +20,14 @@ class SlidingWindowRateLimiter(
 
     private val spacingNanos = if (smoothStarts) windowNanos / rate else 0L
 
-    override fun tick() = tryAcquire() == 0L
+    override fun tick(): Boolean {
+        if (!waiters.tryLock()) return false
+        try {
+            return tryAcquire() == 0L
+        } finally {
+            waiters.unlock()
+        }
+    }
 
     suspend fun acquireBefore(deadline: Long): Boolean {
         waiters.lock()
@@ -39,7 +46,6 @@ class SlidingWindowRateLimiter(
         }
     }
 
-    @Synchronized
     private fun tryAcquire(): Long {
         val now = System.nanoTime()
         while (starts.isNotEmpty() && now - starts.first() >= windowNanos) {
