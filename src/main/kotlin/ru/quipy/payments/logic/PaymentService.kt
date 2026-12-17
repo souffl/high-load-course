@@ -7,7 +7,9 @@ interface PaymentService {
     /**
      * Submit payment request to some external service.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun submitPaymentRequest(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, onFirstAttempt: () -> Unit,
+    )
 }
 
 /**
@@ -17,7 +19,15 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun performPaymentAsync(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, onFirstAttempt: () -> Unit,
+    )
+
+    fun parallelism(): Int
+
+    fun rateLimitPerSecond(): Int
+
+    fun averageProcessingTime(): Duration
 
     fun name(): String
 
