@@ -1,7 +1,5 @@
 package ru.quipy.apigateway
 
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.HttpHeaders
@@ -20,8 +18,6 @@ class APIController(
     @Value("\${payment.queue.retry-after-max-millis:1000}")
     private val retryAfterMaxMillis: Long,
 ) {
-
-    val logger: Logger = LoggerFactory.getLogger(APIController::class.java)
 
     @Autowired
     private lateinit var orderRepository: OrderRepository
@@ -77,8 +73,8 @@ class APIController(
             it
         } ?: throw IllegalArgumentException("No such order $orderId")
 
-        val admission = paymentRequestQueue.submit(deadline) { receivedAt ->
-            orderPayer.processPayment(orderId, order.price, paymentId, deadline, receivedAt)
+        val admission = paymentRequestQueue.submit(deadline) { receivedAt, onFirstAttempt ->
+            orderPayer.processPayment(orderId, order.price, paymentId, deadline, receivedAt, onFirstAttempt)
         }
         return when (admission) {
             is PaymentRequestQueue.Admission.Accepted -> {
@@ -87,10 +83,6 @@ class APIController(
             }
             is PaymentRequestQueue.Admission.Rejected -> {
                 val retryAfterMillis = nextRetryAfterMillis(orderId)
-                logger.info(
-                    "Payment admission rejected: orderId={}, retryAfterMillis={}",
-                    orderId, retryAfterMillis,
-                )
                 ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                     .header(HttpHeaders.RETRY_AFTER, (System.currentTimeMillis() + retryAfterMillis).toString())
                     .build()

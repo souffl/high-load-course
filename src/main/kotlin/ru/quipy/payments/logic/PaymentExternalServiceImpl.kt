@@ -6,6 +6,14 @@ import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tags
 import io.micrometer.core.instrument.Timer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -23,6 +31,10 @@ import java.io.InterruptedIOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.SocketTimeoutException
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.TimeUnit
@@ -41,6 +53,8 @@ class PaymentExternalSystemAdapterImpl(
     writeTimeoutMillis: Long,
     readTimeoutMillis: Long,
     private val providerAttemptTimeout: Duration?,
+    useAsyncHttp: Boolean,
+    dispatchRatePerSecond: Int? = null,
 ) : PaymentExternalSystemAdapter {
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
@@ -58,8 +72,12 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimiter = SlidingWindowRateLimiter(
         rate = rateLimitPerSec.toLong(),
         window = Duration.ofSeconds(1),
+        smoothStarts = !useAsyncHttp,
+        dispatchRatePerSecond = dispatchRatePerSecond,
     )
+    private val concurrentRequests = Semaphore(parallelRequests)
     private val metricTags = Tags.of("service", serviceName, "account", accountName)
+    private val starts = meterRegistry.counter("payment.provider.starts", metricTags)
     private val retries = meterRegistry.counter("payment.provider.retries", metricTags)
     private val phaseTimers = Phase.entries.associateWith { phase ->
         Outcome.entries.associateWith { outcome ->
@@ -72,7 +90,13 @@ class PaymentExternalSystemAdapterImpl(
                 .register(meterRegistry)
         }
     }
-    private val client = OkHttpClient.Builder()
+    private val asyncClient = if (useAsyncHttp) {
+        HttpClient.newBuilder().apply {
+            executor(Dispatchers.Default.asExecutor())
+            if (connectTimeoutMillis > 0) connectTimeout(Duration.ofMillis(connectTimeoutMillis))
+        }.build()
+    } else null
+    private val client = if (useAsyncHttp) null else OkHttpClient.Builder()
         .connectTimeout(connectTimeoutMillis, TimeUnit.MILLISECONDS)
         .writeTimeout(writeTimeoutMillis, TimeUnit.MILLISECONDS)
         .readTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS)
@@ -81,23 +105,23 @@ class PaymentExternalSystemAdapterImpl(
         .build()
         .also(::registerTimeouts)
 
-    override fun performPaymentAsync(
+    override suspend fun performPaymentAsync(
         paymentId: UUID,
         amount: Int,
         paymentStartedAt: Long,
-        deadline: Long
+        deadline: Long,
+        onFirstAttempt: () -> Unit,
     ) {
-        logger.warn("[$accountName] Submitting payment request for payment $paymentId")
-
         val transactionId = UUID.randomUUID()
 
         try {
             // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
             // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-            paymentESService.update(paymentId) {
-                it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+            withContext(Dispatchers.IO) {
+                paymentESService.update(paymentId) {
+                    it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+                }
             }
-            logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
             val request = Request.Builder().run {
                 val requestUrl = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount"
@@ -108,21 +132,26 @@ class PaymentExternalSystemAdapterImpl(
             }.build()
 
             for (attempt in 1..maxAttempts) {
-                rateLimiter.tickBlocking()
-                val callBudget = deadline - now()
-                if (callBudget <= 0) {
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "call budget <= 0")
+                val response = if (asyncClient != null) {
+                    executeAttempt(deadline, attempt, onFirstAttempt) { budget ->
+                        sendAsync(asyncClient, request, budget)
                     }
+                } else {
+                    withContext(Dispatchers.IO) {
+                        executeAttempt(deadline, attempt, onFirstAttempt) { budget ->
+                            requireNotNull(client).newCall(request).run {
+                                timeout().timeout(budget, TimeUnit.MILLISECONDS)
+                                execute().use { it.code to it.body?.string() }
+                            }
+                        }
+                    }
+                }
+                if (response == null) {
+                    recordResult(paymentId, transactionId, false, "call budget <= 0")
                     return
                 }
 
-                val call = client.newCall(request)
-                call.timeout().timeout(callBudget, TimeUnit.MILLISECONDS)
-                if (attempt > 1) retries.increment()
-                val (responseCode, responseBody) = call.execute().use { response ->
-                    response.code to response.body?.string()
-                }
+                val (responseCode, responseBody) = response
                 val body = try {
                     mapper.readValue(responseBody, ExternalSysResponse::class.java)
                 } catch (e: Exception) {
@@ -133,49 +162,77 @@ class PaymentExternalSystemAdapterImpl(
                 val providerTimedOut = providerAttemptTimeout != null && responseCode == 408 && body.message == "Timeout" &&
                     body.transactionId == transactionId.toString() && body.paymentId == paymentId.toString()
                 if (body.result || !(providerTimedOut || isTemporaryError(body.message)) || attempt == maxAttempts) {
-                    logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(body.result, now(), transactionId, reason = body.message)
-                    }
+                    recordResult(paymentId, transactionId, body.result, body.message)
                     return
                 }
 
                 val backoffMillis = if (providerTimedOut) 0L else retryBackoffMillis(attempt)
                 if (now() + backoffMillis >= deadline) {
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = body.message)
-                    }
+                    recordResult(paymentId, transactionId, false, body.message)
                     return
                 }
-                logger.info(
-                    "[$accountName] {} for payment $paymentId; retry {}/{} in {} ms",
-                    body.message, attempt, maxAttempts, backoffMillis
-                )
-                TimeUnit.MILLISECONDS.sleep(backoffMillis)
+                delay(backoffMillis)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            when (e) {
-                is InterruptedIOException -> {
-                    logger.error(
-                        "[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId",
-                        e
-                    )
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
-                    }
-                }
-
-                else -> {
-                    logger.error(
-                        "[$accountName] Payment failed for txId: $transactionId, payment: $paymentId",
-                        e
-                    )
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = e.message)
-                    }
-                }
+            val reason = if (e is InterruptedIOException || e is HttpTimeoutException) {
+                "Request timeout."
+            } else {
+                e.message
             }
+            logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
+            recordResult(paymentId, transactionId, false, reason)
+        }
+    }
+
+    private suspend fun executeAttempt(
+        deadline: Long,
+        attempt: Int,
+        onFirstAttempt: () -> Unit,
+        send: suspend (Long) -> Pair<Int, String?>,
+    ): Pair<Int, String?>? {
+        val waitBudget = deadline - now()
+        if (waitBudget <= 0) return null
+        var acquired = false
+        try {
+            val ready = withTimeoutOrNull(waitBudget) {
+                concurrentRequests.acquire()
+                acquired = true
+                rateLimiter.acquireBefore(deadline)
+            }
+            if (ready != true) return null
+            val callBudget = deadline - now()
+            if (callBudget <= 0) return null
+            if (attempt > 1) retries.increment() else onFirstAttempt()
+            starts.increment()
+            return send(callBudget)
+        } finally {
+            if (acquired) concurrentRequests.release()
+        }
+    }
+
+    private suspend fun sendAsync(client: HttpClient, request: Request, callBudget: Long): Pair<Int, String> {
+        val httpRequest = HttpRequest.newBuilder(request.url.toUri())
+            .timeout(Duration.ofMillis(callBudget))
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build()
+        val timer = Timer.start(meterRegistry)
+        val response = try {
+            withTimeoutOrNull(callBudget) {
+                client.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofString()).await()
+            } ?: throw HttpTimeoutException("Payment provider response timed out")
+        } catch (e: IOException) {
+            recordDuration(Phase.ATTEMPT, if (e is HttpTimeoutException) Outcome.TIMEOUT else Outcome.IO_ERROR, timer)
+            throw e
+        }
+        recordDuration(Phase.ATTEMPT, if (response.statusCode() == 408) Outcome.PROVIDER_TIMEOUT else Outcome.COMPLETED, timer)
+        return response.statusCode() to response.body()
+    }
+
+    private suspend fun recordResult(paymentId: UUID, transactionId: UUID, success: Boolean, reason: String?) {
+        withContext(Dispatchers.IO) {
+            paymentESService.update(paymentId) { it.logProcessing(success, now(), transactionId, reason) }
         }
     }
 
